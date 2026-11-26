@@ -453,12 +453,16 @@ def convert(
         # NOTE: no local `import shutil` here — convert.py already imports it at module scope,
         # and a function-local import would make the name local for the WHOLE function, unbinding
         # the earlier uses. That failure reads as "cannot access local variable 'shutil'".
-        src = Path(hf_path)
+        src = Path(model_path)
         if src.is_dir():
             for pattern in ("*.json", "*.txt", "*.jinja", "*.model"):
                 for f in src.glob(pattern):
                     if f.name not in ("config.json", "model.safetensors.index.json"):
                         _copy_writable_file(f, mlx_path / f.name)
+            if (src / "tiktoken").is_dir():
+                shutil.copytree(
+                    src / "tiktoken", mlx_path / "tiktoken", dirs_exist_ok=True
+                )
         print("[INFO] processor lacks save_pretrained; copied processor files verbatim")
 
     save_config(config, config_path=mlx_path / "config.json")

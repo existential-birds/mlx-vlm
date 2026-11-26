@@ -268,6 +268,12 @@ def main():
         help="Start index for quantized KV cache.",
     )
     parser.add_argument(
+        "--cache-limit",
+        type=int,
+        default=None,
+        help="MLX allocation cache limit in bytes; use 0 to release cached buffers immediately.",
+    )
+    parser.add_argument(
         "--expert-cache-gb",
         type=float,
         default=None,
@@ -457,6 +463,10 @@ def main():
     if args.max_kv_size is not None:
         os.environ["MAX_KV_SIZE"] = str(args.max_kv_size)
     os.environ["QUANTIZED_KV_START"] = str(args.quantized_kv_start)
+    if args.cache_limit is not None:
+        if args.cache_limit < 0:
+            parser.error("--cache-limit must be >= 0")
+        os.environ["MLX_VLM_CACHE_LIMIT"] = str(args.cache_limit)
     if args.expert_cache_gb is not None:
         os.environ["EXPERT_CACHE_GB"] = str(args.expert_cache_gb)
     if args.top_logprobs_k is not None:

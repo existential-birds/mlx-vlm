@@ -75,6 +75,16 @@ def _get_draft_block_size_from_env():
     return int(draft_block_size_str) if draft_block_size_str else None
 
 
+def _get_cache_limit_from_env():
+    cache_limit_str = os.environ.get("MLX_VLM_CACHE_LIMIT")
+    if cache_limit_str is None or not cache_limit_str.strip():
+        return None
+    limit = int(cache_limit_str)
+    if limit < 0:
+        raise ValueError("MLX_VLM_CACHE_LIMIT must be >= 0")
+    return limit
+
+
 def load_local_drafter(target, path, kind, block_size):
     """Load a local drafter, retaining autoregressive fallback on incompatibility."""
     path = path or os.environ.get("MLX_VLM_DRAFT_MODEL")
@@ -1877,6 +1887,12 @@ class ResponseGenerator:
         return pending, should_stop
 
     def _run(self):
+        prev_cache_limit = None
+        cache_limit = getattr(self, "cache_limit", None)
+        if cache_limit is None:
+            cache_limit = _get_cache_limit_from_env()
+        if cache_limit is not None and mx.metal.is_available():
+            prev_cache_limit = mx.set_cache_limit(cache_limit)
         try:
             self._run_impl()
         finally:
@@ -1899,6 +1915,8 @@ class ResponseGenerator:
                 self.apc_manager = None
                 clear_mlx_streams()
                 mx.clear_cache()
+                if prev_cache_limit is not None and mx.metal.is_available():
+                    mx.set_cache_limit(prev_cache_limit)
 
     def _start_batch_request(self, request, batch_gen, active, generation_stream):
         rqueue = request.rqueue
