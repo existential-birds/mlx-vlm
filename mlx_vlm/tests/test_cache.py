@@ -4842,3 +4842,84 @@ def test_ernie55_cache_merge_extract_filter_and_reset():
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+
+def test_inkling2_arrays_cache_clears_spent_left_padding():
+    ac_zero = C.ArraysCache(4, left_padding=[0, 0])
+    assert ac_zero.left_padding is None
+
+    ac = C.ArraysCache(4, left_padding=[2, 5, 0])
+    assert ac.left_padding is not None
+    ac.advance(4)
+    assert ac.left_padding is not None
+    gen = ac.start_speculation(3)
+    ac.advance(3)
+    assert ac.left_padding is None
+    ac.abort_speculation(gen)
+    assert ac.left_padding is not None
+    ac.advance(1)
+    assert ac.left_padding is None
+
+
+def test_inkling2_batch_kv_cache_with_sink():
+    bkv = C.BatchKVCache([0, 2])
+    k = mx.ones((2, 4, 5, 16), dtype=mx.bfloat16)
+    v = -mx.ones((2, 4, 5, 16), dtype=mx.bfloat16)
+    bkv.update_and_fetch(k, v)
+    ks, vs = bkv.with_sink(5)
+    mx.eval(ks, vs)
+    assert ks.shape == (2, 4, 6, 16)
+    np.testing.assert_array_equal(np.array(ks[:, :, :5, :].astype(mx.float32)), 1.0)
+    np.testing.assert_array_equal(np.array(ks[:, :, 5:, :].astype(mx.float32)), 0.0)
+    np.testing.assert_array_equal(np.array(vs[:, :, 5:, :].astype(mx.float32)), 0.0)
+
+    bkv.trim(2)
+    ks2, vs2 = bkv.with_sink(3)
+    mx.eval(ks2, vs2)
+    assert ks2.shape == (2, 4, 4, 16)
+    np.testing.assert_array_equal(np.array(ks2[:, :, 3:, :].astype(mx.float32)), 0.0)
+
+
+def test_inkling2_batched_head_prep_and_controllers():
+    from mlx_vlm.models.inkling2.kernels import prepare_attention_heads
+    from mlx_vlm.models.inkling2.language import l2_clip
+
+    mx.random.seed(7)
+    q = mx.random.normal((4, 1, 24, 128)).astype(mx.bfloat16) * 10
+    k = mx.random.normal((4, 1, 8, 128)).astype(mx.bfloat16) * 10
+    v = mx.random.normal((4, 1, 8, 128)).astype(mx.bfloat16)
+    r = mx.random.normal((4, 1, 24, 16)).astype(mx.bfloat16) * 5
+    qs = mx.ones((24, 128), dtype=mx.bfloat16) * 1.25
+    rs = mx.ones((24, 16), dtype=mx.bfloat16) * 0.75
+    prepared = prepare_attention_heads(q, k, v, r, qs, rs, 22.6274, 8.0, 1e-6)
+    assert prepared is not None
+    qo, ko, vo, ro = prepared
+    q_ref = l2_clip(q, 22.6274, qs)
+    k_ref = l2_clip(k, 22.6274)
+    v_ref = mx.fast.rms_norm(v.astype(mx.float32), None, 1e-6).astype(mx.bfloat16)
+    r_ref = l2_clip(r, 8.0, rs)
+    for got, exp in ((qo, q_ref), (ko, k_ref), (vo, v_ref), (ro, r_ref)):
+        np.testing.assert_allclose(
+            np.array(got.astype(mx.float32)),
+            np.array(exp.astype(mx.float32)),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+    lm = make_inkling2_model("mini").language_model
+    mx.random.seed(11)
+    for p_name, arr in lm.trainable_parameters().items():
+        pass
+    toks = mx.array([[1, 2, 3], [4, 5, 6]], dtype=mx.int32)
+    lm.train(True)
+    ref_logits = lm(toks).logits
+    lm.train(False)
+    opt_logits = lm(toks).logits
+    mx.eval(ref_logits, opt_logits)
+    np.testing.assert_allclose(
+        np.array(opt_logits.astype(mx.float32)),
+        np.array(ref_logits.astype(mx.float32)),
+        atol=2e-2,
+        rtol=2e-2,
+    )

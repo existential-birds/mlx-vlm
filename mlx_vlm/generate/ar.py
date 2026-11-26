@@ -975,7 +975,7 @@ def _make_cache(
                 return _make_quant_cache(left_padding)
             return cache.BatchKVCache(left_padding)
         elif isinstance(c, cache.ArraysCache):
-            c.left_padding = mx.array(left_padding)
+            c.set_left_padding_list(left_padding)
             return c
         elif isinstance(c, cache.PoolingCache):
             return cache.BatchPoolingCache(c.ratio, left_padding)

@@ -998,6 +998,7 @@ class ArraysCache(_BaseCache):
         instance = super().__new__(cls)
         instance._left_padding = None
         instance._left_padding_advance = 0
+        instance._left_padding_max = None
         instance._lengths = None
         instance._lengths_advance = 0
         instance._speculation = None
@@ -1008,11 +1009,31 @@ class ArraysCache(_BaseCache):
     def __init__(self, size, left_padding: Optional[List[int]] = None):
         self.cache = [None] * size
         if left_padding:
-            self.left_padding = mx.array(left_padding)
+            self.set_left_padding_list(left_padding)
+
+    def set_left_padding_list(self, padding: List[int]) -> None:
+        max_pad = max(padding) if padding else 0
+        if max_pad <= 0:
+            self._left_padding = None
+            self._left_padding_advance = 0
+            self._left_padding_max = None
+        else:
+            self._left_padding = mx.array(padding)
+            self._left_padding_advance = 0
+            self._left_padding_max = int(max_pad)
 
     @property
     def left_padding(self):
         if self._left_padding is None:
+            return None
+        if (
+            self._left_padding_max is not None
+            and self._left_padding_advance >= self._left_padding_max
+        ):
+            if not self.is_speculating:
+                self._left_padding = None
+                self._left_padding_advance = 0
+                self._left_padding_max = None
             return None
         if self._left_padding_advance == 0:
             return self._left_padding
@@ -1020,8 +1041,12 @@ class ArraysCache(_BaseCache):
 
     @left_padding.setter
     def left_padding(self, value):
+        if isinstance(value, (list, tuple)):
+            self.set_left_padding_list(list(value))
+            return
         self._left_padding = value
         self._left_padding_advance = 0
+        self._left_padding_max = None
 
     @property
     def lengths(self):
@@ -1428,6 +1453,14 @@ class ArraysCache(_BaseCache):
             self._lengths_advance += N
         if self._left_padding is not None:
             self._left_padding_advance += N
+            if (
+                not self.is_speculating
+                and self._left_padding_max is not None
+                and self._left_padding_advance >= self._left_padding_max
+            ):
+                self._left_padding = None
+                self._left_padding_advance = 0
+                self._left_padding_max = None
 
     def make_mask(self, N: int):
         if self.left_padding is not None:
@@ -1725,6 +1758,7 @@ class BatchKVCache(_BaseCache):
         self.left_padding = mx.array(left_padding)
         self.offset = mx.array([-pad for pad in left_padding])
         self._idx = 0
+        self._sink_clean = False
 
         self._right_padding = None
 
@@ -1746,12 +1780,35 @@ class BatchKVCache(_BaseCache):
                 self.values = mx.concatenate([self.values, new_v], axis=2)
             else:
                 self.keys, self.values = new_k, new_v
+            self._sink_clean = True
 
         self.offset += keys.shape[2]
         self._idx += keys.shape[2]
         self.keys[..., prev : self._idx, :] = keys
         self.values[..., prev : self._idx, :] = values
         return self.keys[..., : self._idx, :], self.values[..., : self._idx, :]
+
+    def with_sink(self, size: int):
+        if (
+            getattr(self, "_sink_clean", False)
+            and self.keys is not None
+            and 0 <= size < self.keys.shape[2]
+        ):
+            return self.keys[..., : size + 1, :], self.values[..., : size + 1, :]
+        b, n_kv, _, hd = self.keys.shape
+        return (
+            mx.concatenate(
+                [self.keys[..., :size, :], mx.zeros((b, n_kv, 1, hd), self.keys.dtype)],
+                axis=2,
+            ),
+            mx.concatenate(
+                [
+                    self.values[..., :size, :],
+                    mx.zeros((b, n_kv, 1, self.values.shape[3]), self.values.dtype),
+                ],
+                axis=2,
+            ),
+        )
 
     def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
         if left_padding is not None:
@@ -1780,6 +1837,7 @@ class BatchKVCache(_BaseCache):
             self.offset -= padding
             self.left_padding += padding
             self._right_padding = None
+            self._sink_clean = False
 
     @property
     def state(self):
@@ -1793,6 +1851,7 @@ class BatchKVCache(_BaseCache):
     def state(self, v):
         self.keys, self.values, self.offset, self.left_padding = v
         self._idx = 0 if self.keys is None else self.keys.shape[2]
+        self._sink_clean = False
 
     def is_trimmable(self):
         return True
@@ -1801,6 +1860,7 @@ class BatchKVCache(_BaseCache):
         n = min(self._idx, n)
         self._idx -= n
         self.offset -= n
+        self._sink_clean = False
         return n
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs):
@@ -1873,6 +1933,7 @@ class BatchKVCache(_BaseCache):
             mx.concatenate, zip(*(pad(self), pad(other)))
         )
         self._idx = max_idx
+        self._sink_clean = False
 
     def extract(self, idx):
         cache = KVCache()

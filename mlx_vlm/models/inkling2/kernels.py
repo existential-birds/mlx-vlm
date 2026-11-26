@@ -166,10 +166,10 @@ def prepare_attention_heads(q, k, v, r, q_scale, r_scale, clip, rel_clip, eps):
     if not mx.metal.is_available() or mx.default_device() != mx.gpu:
         return None
     batch, rows, heads, dim = q.shape
+    total_rows = batch * rows
     kv_heads = k.shape[2]
     if (
-        batch != 1
-        or not 1 <= rows <= 8
+        not 1 <= total_rows <= 8
         or dim != 128
         or k.shape != (batch, rows, kv_heads, dim)
         or v.shape != k.shape
@@ -179,10 +179,37 @@ def prepare_attention_heads(q, k, v, r, q_scale, r_scale, clip, rel_clip, eps):
         or any(a.dtype != mx.bfloat16 for a in (q, k, v, r, q_scale, r_scale))
     ):
         return None
-    return _attention_head_kernel()(
-        inputs=[q, k, v, r, q_scale, r_scale, _head_parameters(clip, rel_clip, eps)],
-        grid=(32, 2 * (heads + kv_heads), rows),
+    if batch == 1:
+        return _attention_head_kernel()(
+            inputs=[q, k, v, r, q_scale, r_scale, _head_parameters(clip, rel_clip, eps)],
+            grid=(32, 2 * (heads + kv_heads), rows),
+            threadgroup=(32, 1, 1),
+            output_shapes=[q.shape, k.shape, v.shape, r.shape],
+            output_dtypes=[mx.bfloat16] * 4,
+        )
+    qo, ko, vo, ro = _attention_head_kernel()(
+        inputs=[
+            q.reshape(1, total_rows, heads, dim),
+            k.reshape(1, total_rows, kv_heads, dim),
+            v.reshape(1, total_rows, kv_heads, dim),
+            r.reshape(1, total_rows, heads, 16),
+            q_scale,
+            r_scale,
+            _head_parameters(clip, rel_clip, eps),
+        ],
+        grid=(32, 2 * (heads + kv_heads), total_rows),
         threadgroup=(32, 1, 1),
-        output_shapes=[q.shape, k.shape, v.shape, r.shape],
+        output_shapes=[
+            (1, total_rows, heads, dim),
+            (1, total_rows, kv_heads, dim),
+            (1, total_rows, kv_heads, dim),
+            (1, total_rows, heads, 16),
+        ],
         output_dtypes=[mx.bfloat16] * 4,
+    )
+    return (
+        qo.reshape(batch, rows, heads, dim),
+        ko.reshape(batch, rows, kv_heads, dim),
+        vo.reshape(batch, rows, kv_heads, dim),
+        ro.reshape(batch, rows, heads, 16),
     )

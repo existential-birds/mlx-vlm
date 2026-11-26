@@ -86,6 +86,30 @@ def _attention_residual(states, query, normalize_values):
     return weights @ (keys if normalize_values else states)
 
 
+@mx.compile
+def _message_controller_single(x, message, down_w, fg_w, eps):
+    nx = mx.fast.rms_norm(x, None, eps)
+    nm = mx.fast.rms_norm(message, None, eps)
+    pair = mx.concatenate([nx, nm], axis=-1).astype(down_w.dtype)
+    hidden = (pair @ down_w.T).astype(mx.float32)
+    fg = mx.tanh(hidden @ fg_w.T)
+    width = x.shape[-1]
+    return (1.0 - fg[..., :width]) * x + fg[..., width:] * message
+
+
+@mx.compile
+def _message_controller_triple(parts_3, msgs_3, down_3, fg_3, eps):
+    b, length, _, width = parts_3.shape
+    nx = mx.fast.rms_norm(parts_3, None, eps)
+    nm = mx.fast.rms_norm(msgs_3, None, eps)
+    pair = mx.concatenate([nx, nm], axis=-1).astype(down_3.dtype)
+    p3 = pair.reshape(b * length, 3, 2 * width).swapaxes(0, 1)
+    hidden = (p3 @ down_3.swapaxes(-1, -2)).astype(mx.float32)
+    fg = mx.tanh(hidden @ fg_3.swapaxes(-1, -2))
+    fg = fg.swapaxes(0, 1).reshape(b, length, 3, 2 * width)
+    return (1.0 - fg[..., :width]) * parts_3 + fg[..., width:] * msgs_3
+
+
 _conv_history_kernel = mx.fast.metal_kernel(
     name="inkling_masked_conv_history",
     input_names=["state", "inputs", "mask"],
@@ -488,7 +512,7 @@ class Attention(nn.Module):
             sinks = sinks[..., self.head_start : self.head_start + self.n_heads]
         sinks = sinks.transpose(0, 2, 1)[..., None]
         mask = mx.concatenate([mask, sinks], axis=-1)
-        if isinstance(kv, AttentionSinkKVCache):
+        if hasattr(kv, "with_sink"):
             k, v = kv.with_sink(size)
         else:
             k = mx.concatenate(
@@ -600,7 +624,19 @@ class MessageController(nn.Module):
         self.gain_weight = mx.zeros((width, rank))
         self.eps = config.rms_norm_eps
 
+    def _fused_fg_weight(self):
+        fw, gw = self.forget_weight, self.gain_weight
+        cached = self.get("_fg_weight_cache")
+        if cached is None or cached[0] is not fw or cached[1] is not gw:
+            fg = mx.contiguous(mx.concatenate([fw, gw], axis=0))
+            self._fg_weight_cache = (fw, gw, fg)
+        return self._fg_weight_cache[2]
+
     def __call__(self, x, message):
+        if not self.training:
+            return _message_controller_single(
+                x, message, self.down_weight, self._fused_fg_weight(), self.eps
+            )
         pair = mx.concatenate(
             [mx.fast.rms_norm(v, None, self.eps) for v in (x, message)], axis=-1
         )
@@ -644,6 +680,20 @@ class DecoderLayer(nn.Module):
                 name: MessageController(config) for name in ("attn", "k", "v", "mlp")
             }
 
+    def _triple_controller_weights(self):
+        ctls = [self.controllers[name] for name in ("attn", "k", "v")]
+        key = tuple(
+            w
+            for c in ctls
+            for w in (c.down_weight, c.forget_weight, c.gain_weight)
+        )
+        cached = self.get("_triple_ctl_cache")
+        if cached is None or any(a is not b for a, b in zip(cached[0], key)):
+            down_3 = mx.contiguous(mx.stack([c.down_weight for c in ctls]))
+            fg_3 = mx.contiguous(mx.stack([c._fused_fg_weight() for c in ctls]))
+            self._triple_ctl_cache = (key, down_3, fg_3)
+        return self._triple_ctl_cache[1], self._triple_ctl_cache[2]
+
     def __call__(self, x, blocks, cache=None, messages=None, speculative_verify=False):
         conv = cache[1] if cache is not None else None
         mask = _cache_padding_mask(conv, x.shape[1])
@@ -658,6 +708,26 @@ class DecoderLayer(nn.Module):
                 cache=cache,
                 conv_mask=mask,
             )
+        elif messages is not None and not self.training:
+            p3 = (
+                mx.broadcast_to(mixed, (*x.shape[:2], 3, x.shape[-1]))
+                if mixed.shape[-2] == 1
+                else mixed
+            )
+            down_3, fg_3 = self._triple_controller_weights()
+            out3 = _message_controller_triple(
+                p3, messages[..., :3, :], down_3, fg_3, self.controllers["attn"].eps
+            )
+            if self.is_sliding:
+                normed3 = self.input_layernorm(out3).astype(x.dtype)
+                parts = [normed3[..., 0, :], normed3[..., 1, :], normed3[..., 2, :]]
+            else:
+                parts = [
+                    self.q_input_layernorm(out3[..., 0, :]).astype(x.dtype),
+                    self.k_input_layernorm(out3[..., 1, :]).astype(x.dtype),
+                    self.v_input_layernorm(out3[..., 2, :]).astype(x.dtype),
+                ]
+            attn = self.self_attn(*parts, cache=cache, conv_mask=mask)
         else:
             parts = [mixed[..., min(i, mixed.shape[-2] - 1), :] for i in range(3)]
             if messages is not None:
